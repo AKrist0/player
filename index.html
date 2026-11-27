@@ -239,26 +239,48 @@ async function fetchTitle(it){
 }
 
 /* ---------- Bandcamp page → embed id (Bandcamp blocks direct reads, so public CORS relays are tried in turn) ---------- */
-const RELAYS=[u=>'https://corsproxy.io/?url='+encodeURIComponent(u),u=>'https://api.allorigins.win/raw?url='+encodeURIComponent(u),u=>'https://api.codetabs.com/v1/proxy?quest='+encodeURIComponent(u)];
+const RELAYS=[
+  u=>['https://corsproxy.io/?url='+encodeURIComponent(u)],
+  u=>['https://api.allorigins.win/raw?url='+encodeURIComponent(u)],
+  u=>['https://api.allorigins.win/get?url='+encodeURIComponent(u),'json'],
+  u=>['https://api.codetabs.com/v1/proxy?quest='+encodeURIComponent(u)],
+  u=>['https://everyorigin.jwvbremen.nl/api/get?url='+encodeURIComponent(u),'json'],
+  u=>['https://whateverorigin.org/get?url='+encodeURIComponent(u),'json']];
 const isoDur=s=>{const m=String(s).match(/P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?/);return m?(+(m[1]||0))*86400+(+(m[2]||0))*3600+(+(m[3]||0))*60+(+(m[4]||0)):0};
+/* Length of a Bandcamp track, or of a whole album, read from the page itself */
+function bcDuration(doc,isAlbum){
+  const sum=a=>a.filter(x=>x>0).reduce((x,y)=>x+y,0);
+  const tr=doc.querySelector('[data-tralbum]');
+  if(tr){try{const t=JSON.parse(tr.getAttribute('data-tralbum'));const d=(t.trackinfo||[]).map(x=>+x.duration||0);const v=isAlbum?sum(d):d[0];if(v>0)return v}catch{}}
+  for(const s of doc.querySelectorAll('script[type="application/ld+json"]')){try{const j=JSON.parse(s.textContent);
+    if(!isAlbum&&j.duration)return isoDur(j.duration);
+    const items=(j.track&&j.track.itemListElement)||[];const d=sum(items.map(x=>isoDur((x.item||x).duration||'')));if(d>0)return d;
+    if(j.duration)return isoDur(j.duration)}catch{}}
+  return 0}
+function bcRead(html){
+  const doc=new DOMParser().parseFromString(html,'text/html');
+  const v=doc.querySelector('meta[property="og:video"]'),pp=doc.querySelector('meta[name="bc-page-properties"]'),vc=v&&v.content||'';
+  let album=(vc.match(/album=(\d+)/)||[])[1]||null,track=(vc.match(/track=(\d+)/)||[])[1]||null;
+  if(!album&&!track&&pp){try{const j=JSON.parse(pp.content);if(j.item_type==='a')album=String(j.item_id);else track=String(j.item_id)}catch{}}
+  const ogt=doc.querySelector('meta[property="og:title"]');
+  return{album,track,title:ogt?decode(ogt.content):'',dur:bcDuration(doc,!!album&&!track)}}
 const bcPending={};
 function resolveBandcamp(it){
-  if(it.meta.album||it.meta.track)return Promise.resolve(true);
+  const hasId=!!(it.meta.album||it.meta.track);
+  const page=it.meta.page||(/\.bandcamp\.com\/(track|album)\//.test(it.src)?it.src:'');
+  if(hasId&&(it.dur||!page))return Promise.resolve(true);
   return bcPending[it.id]||(bcPending[it.id]=(async()=>{
     for(const r of RELAYS){try{
-      const res=await withTimeout(fetch(r(it.src)),10000,'timeout');if(!res.ok)continue;const html=await res.text();
-      const doc=new DOMParser().parseFromString(html,'text/html');
-      const v=doc.querySelector('meta[property="og:video"]'),pp=doc.querySelector('meta[name="bc-page-properties"]');
-      let album=null,track=null;const vc=v&&v.content||'';
-      album=(vc.match(/album=(\d+)/)||[])[1]||null;track=(vc.match(/track=(\d+)/)||[])[1]||null;
-      if(!album&&!track&&pp){try{const j=JSON.parse(pp.content);if(j.item_type==='a')album=String(j.item_id);else track=String(j.item_id)}catch{}}
-      if(!album&&!track)continue;
-      it.meta={album,track};
-      const ogt=doc.querySelector('meta[property="og:title"]');if(!it.title&&ogt)it.title=decode(ogt.content);
-      if(!it.dur){const ds=[...html.matchAll(/"duration"\s*:\s*"(P[^"]+)"/g)].map(m=>isoDur(m[1])).filter(x=>x>0);
-        if(ds.length)it.dur=album&&ds.length>1?ds.slice(ds[0]>=ds.slice(1).reduce((a,b)=>a+b,0)-2?1:0).reduce((a,b)=>a+b,0):ds[0]}
-      changed();renderList();return true}catch{}}
-    delete bcPending[it.id];return false})());
+      const[u,kind]=r(page);const res=await withTimeout(fetch(u),10000,'timeout');if(!res.ok)continue;
+      const html=kind==='json'?((await res.json())||{}).contents||'':await res.text();
+      const d=bcRead(html);if(!d.album&&!d.track)continue;
+      if(!hasId){it.meta.album=d.album;it.meta.track=d.track}
+      if(!it.title&&d.title)it.title=d.title;
+      if(!it.dur&&d.dur)it.dur=d.dur;
+      changed();renderList();
+      if(S.playing&&S.playing.item===it.id){curDur=it.dur||curDur;renderNow(it)}
+      return true}catch{}}
+    delete bcPending[it.id];return hasId})());
 }
 
 /* ---------- script loaders ---------- */
@@ -323,7 +345,7 @@ async vimeo(it,c){
   return{toggle:()=>p.getPaused().then(x=>x?p.play():p.pause()),destroy:()=>{try{p.destroy()}catch{}f.remove()},volume:v=>p.setVolume(v/100),seek:s=>p.setCurrentTime(s),restart:()=>p.setCurrentTime(0),time:()=>pos};
 },
 async bandcamp(it,c){
-  if(!it.meta.album&&!it.meta.track){c.status('Looking up the Bandcamp player…');if(!await resolveBandcamp(it))throw new Error('Could not read this Bandcamp page. Use the "Bandcamp → Seamless" bookmark from Settings')}
+  if(!(it.meta.album||it.meta.track)||!it.dur){c.status('Looking up the Bandcamp player…');if(!await resolveBandcamp(it))throw new Error('Could not read this Bandcamp page. Use the "Bandcamp → Seamless" bookmark from Settings')}
   const m=it.meta,album=m.album&&!m.track;
   const f=frame(`https://bandcamp.com/EmbeddedPlayer/${m.album?'album='+m.album+'/':''}${m.track?'track='+m.track+'/':''}size=large/bgcol=ffffff/linkcol=1240e0/tracklist=${album?'true':'false'}/artwork=small/transparent=true/`,'autoplay');
   f.style.width='100%';f.style.height='100%';f.style.border='0';
@@ -414,10 +436,11 @@ ${it.type==='bandcamp'?`<input class="dur" data-act="dur" value="${esc(fmt(it.du
 /* ---------- adding ---------- */
 function addText(txt){
   const errs=[],add=[];
-  txt=txt.replace(/<iframe[\s\S]*?src=["']([^"']+)["'][\s\S]*?(?:<\/iframe>|$)/gi,(m,src)=>{const t=(m.match(/<a[^>]*>([^<]+)<\/a>/i)||[])[1];return '\n'+src+(t?'\t'+decode(t):'')+'\n'});
-  for(const line of txt.split('\n')){const[urlPart,title]=line.split('\t');
-    for(const tok of(title?[urlPart]:urlPart.split(/\s+/))){const r=parseLink(tok);if(!r)continue;if(r.error){errs.push(r.error);continue}
-      add.push({id:uid(),...r,title:title?title.trim():'',artist:'',dur:0})}}
+  txt=txt.replace(/<iframe[\s\S]*?src=["']([^"']+)["'][\s\S]*?(?:<\/iframe>|$)/gi,(m,src)=>{const a=m.match(/<a[^>]*href=["']([^"']+)["'][^>]*>([^<]*)<\/a>/i)||[];return '\n'+src+'\t'+(a[2]?decode(a[2]):'')+'\t\t'+(a[1]||'')+'\n'});
+  for(const line of txt.split('\n')){const[urlPart,title,dur,page]=line.split('\t');const tabbed=line.includes('\t');
+    for(const tok of(tabbed?[urlPart]:urlPart.split(/\s+/))){const r=parseLink(tok);if(!r)continue;if(r.error){errs.push(r.error);continue}
+      if(r.type==='bandcamp'&&page&&/^https:\/\/[\w.-]+\.bandcamp\.com\//.test(page.trim()))r.meta.page=page.trim();
+      add.push({id:uid(),...r,title:title?title.trim():'',artist:'',dur:+dur>0?+dur:0})}}
   const p=pl();p.items.push(...add);
   $('#msgs').innerHTML=errs.map(e=>'<div>'+esc(e)+'</div>').join('');
   if(add.length){changed();renderList();add.forEach(it=>{if(it.type==='bandcamp')resolveBandcamp(it).then(ok=>{if(!ok)$('#msgs').insertAdjacentHTML('beforeend','<div>'+esc('Could not read '+it.src+' yet; it will retry on play. If it keeps failing, use the bookmark in Settings.')+'</div>')});else if(!it.title)fetchTitle(it)})}
@@ -456,7 +479,7 @@ function cleanItem(x){if(!x||typeof x!=='object')return null;
   const base={id:String(x.id||uid()).slice(0,40),title:String(x.title||'').slice(0,300),artist:String(x.artist||'').slice(0,200),dur:+x.dur>0?+x.dur:0};
   if(x.type==='file')return{...base,type:'file',src:String(x.src||'file').slice(0,300),fileKey:String(x.fileKey||''),mime:String(x.mime||'').slice(0,60)};
   const p=parseLink(String(x.src||''));if(!p||p.error)return null;
-  if(p.type==='bandcamp'&&x.meta){for(const k of['album','track'])if(/^\d+$/.test(x.meta[k]||''))p.meta[k]=String(x.meta[k])}
+  if(p.type==='bandcamp'&&x.meta){for(const k of['album','track'])if(/^\d+$/.test(x.meta[k]||''))p.meta[k]=String(x.meta[k]);if(/^https:\/\/[\w.-]+\.bandcamp\.com\//.test(x.meta.page||''))p.meta.page=String(x.meta.page)}
   return{...base,...p}}
 function importData(d,replace){
   if(!d||!Array.isArray(d.playlists))throw new Error('Not a Seamless playlist file');
@@ -512,7 +535,7 @@ document.addEventListener('keydown',e=>{if(e.target.closest('input,textarea,sele
 if('mediaSession' in navigator)try{const ms=navigator.mediaSession;ms.setActionHandler('nexttrack',()=>next(false));ms.setActionHandler('previoustrack',prev);ms.setActionHandler('play',()=>A?A.toggle():toggle());ms.setActionHandler('pause',()=>A&&A.toggle())}catch{}
 
 /* ---------- start ---------- */
-$('#bm').href="javascript:(()=>{const v=document.querySelector('meta[property=\"og:video\"]'),t=document.querySelector('meta[property=\"og:title\"]');if(!v){alert('Open a Bandcamp track or album page first');return}const s=v.content+'\\t'+(t?t.content:'');navigator.clipboard.writeText(s).then(()=>alert('Copied. Paste it into Seamless.'),()=>prompt('Copy this:',s))})()";
+$('#bm').href="javascript:(()=>{const q=s=>document.querySelector(s),v=q('meta[property=\"og:video\"]'),t=q('meta[property=\"og:title\"]');if(!v){alert('Open a Bandcamp track or album page first');return}let d=0;try{const T=JSON.parse(q('[data-tralbum]').getAttribute('data-tralbum')).trackinfo.map(x=>+x.duration||0);d=/album=/.test(v.content)&&!/track=/.test(v.content)?T.reduce((a,b)=>a+b,0):T[0]}catch(e){}const s=v.content+'\\t'+(t?t.content:'')+'\\t'+Math.round(d)+'\\t'+location.origin+location.pathname;navigator.clipboard.writeText(s).then(()=>alert('Copied. Paste it into Seamless.'),()=>prompt('Copy this:',s))})()";
 if(location.protocol==='file:')$('#warn').style.display='block';
 S.playing=null;tg();renderList();
 idb.keys().then(ks=>{ks.forEach(k=>have.add(k));renderList()}).catch(()=>{});
