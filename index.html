@@ -117,7 +117,7 @@ dialog::backdrop{background:#0008}
   <button id="plNew" title="New playlist">New</button>
   <button id="plMenu" title="Playlist, sync and help">Settings</button>
 </header>
-<div id="inc" role="region" aria-label="Shared playlist"><span id="incTxt"></span><span class="row"><button class="pri" id="incPlay">Add &amp; play</button><button id="incAdd">Add to my playlists</button><button id="incNo">Dismiss</button></span></div>
+<div id="inc" role="region" aria-label="Shared playlist"><span id="incTxt"></span><span class="row"><button class="pri" id="incPlay">Play</button><button id="incAdd">Remove it</button><button id="incNo">OK</button></span></div>
 <div id="warn">Opened from disk: YouTube refuses to play on <code>file://</code>. In this folder run <code>python3 -m http.server</code> and open <code>http://localhost:8000/seamless.html</code>, or host the file on GitHub Pages.</div>
 <main>
   <section class="player">
@@ -137,7 +137,7 @@ dialog::backdrop{background:#0008}
   </section>
   <section class="side">
     <div class="add">
-      <textarea id="links" placeholder="Paste links, one per line: YouTube, Spotify, SoundCloud, Vimeo, Bandcamp embed code, or direct .mp3/.flac URLs"></textarea>
+      <textarea id="links" placeholder="Paste links, one per line: YouTube, Spotify, SoundCloud, Bandcamp, Vimeo, direct .mp3/.flac URLs, or a Seamless share link"></textarea>
       <div class="row">
         <button class="pri" id="bAdd">Add links</button>
         <button id="bFiles">Add files</button>
@@ -482,6 +482,7 @@ ${it.type==='bandcamp'?`<input class="dur" data-act="dur" value="${esc(fmt(it.du
 
 /* ---------- adding ---------- */
 function addText(txt){
+  const sh=txt.match(/#pl=([jz][\w-]+)/);if(sh){openShare(sh[1]);return 1}
   const errs=[],add=[];
   txt=txt.replace(/<iframe[\s\S]*?src=["']([^"']+)["'][\s\S]*?(?:<\/iframe>|$)/gi,(m,src)=>{const a=m.match(/<a[^>]*href=["']([^"']+)["'][^>]*>([^<]*)<\/a>/i)||[];return '\n'+src+'\t'+(a[2]?decode(a[2]):'')+'\t\t'+(a[1]||'')+'\n'});
   for(const line of txt.split('\n')){const[urlPart,title,dur,page]=line.split('\t');const tabbed=line.includes('\t');
@@ -602,19 +603,26 @@ $('#plShare').onclick=async()=>{const p=pl(),links=p.items.filter(x=>x.type!=='f
 $('#shClose').onclick=()=>$('#shDlg').close();
 $('#shCopy').onclick=()=>{const u=$('#shUrl').value;if(!u)return;navigator.clipboard.writeText(u).then(()=>$('#shMsg').textContent='Copied',()=>{$('#shUrl').select();document.execCommand('copy');$('#shMsg').textContent='Copied'})};
 $('#shNative').onclick=()=>navigator.share({title:pl().name,url:$('#shUrl').value}).catch(()=>{});
-let incoming=null;
-async function checkHash(){const m=location.hash.match(/^#pl=([jz][\w-]+)$/);if(!m)return;
-  try{const o=await unpack(m[1]);const items=(Array.isArray(o.i)?o.i:[]).slice(0,2000).map(r=>cleanItem({src:r.s,title:r.t,artist:r.a,dur:r.d,meta:r.m})).filter(Boolean);
-    if(!items.length)throw 0;items.forEach(x=>x.id=uid());incoming={name:String(o.n||'Shared playlist').slice(0,80),items};
-    $('#incTxt').textContent='Shared playlist: "'+incoming.name+'" — '+items.length+' item'+(items.length===1?'':'s');$('#inc').classList.add('show')}
-  catch{$('#incTxt').textContent='This share link is damaged or incomplete.';$('#incPlay').hidden=$('#incAdd').hidden=true;$('#inc').classList.add('show')}}
-const clearInc=()=>{incoming=null;$('#inc').classList.remove('show');$('#incPlay').hidden=$('#incAdd').hidden=false;history.replaceState(null,'',location.pathname+location.search)};
-function takeIncoming(){if(!incoming)return null;const only=S.playlists.length===1&&!S.playlists[0].items.length;let name=incoming.name;const names=new Set(only?[]:S.playlists.map(p=>p.name));for(let k=2;names.has(name);k++)name=incoming.name+' ('+k+')';
-  const p={id:uid(),name,items:incoming.items};
-  if(only)S.playlists=[p];else S.playlists.push(p);
-  S.view=p.id;changed();renderList();clearInc();return p}
-$('#incAdd').onclick=()=>takeIncoming();
-$('#incPlay').onclick=()=>{const p=takeIncoming();if(p&&p.items.length){errStreak=0;played=new Set();playItem(p.id,p.items[0].id)}};
+let sharedPl=null;
+const hcode=s=>{let h=5381;for(let i=0;i<s.length;i++)h=(h*33^s.charCodeAt(i))>>>0;return h.toString(36)+s.length};
+async function openShare(code){
+  try{const o=await unpack(code);const items=(Array.isArray(o.i)?o.i:[]).slice(0,2000).map(r=>cleanItem({src:r.s,title:r.t,artist:r.a,dur:r.d,meta:r.m})).filter(Boolean);
+    if(!items.length)throw 0;
+    S.shared=S.shared||{};const key=hcode(code);let p=S.playlists.find(x=>x.id===S.shared[key]);
+    if(!p){items.forEach(x=>x.id=uid());const base=String(o.n||'Shared playlist').slice(0,80);
+      const only=S.playlists.length===1&&!S.playlists[0].items.length;const names=new Set(only?[]:S.playlists.map(x=>x.name));
+      let name=base;for(let k=2;names.has(name);k++)name=base+' ('+k+')';
+      p={id:uid(),name,items};if(only)S.playlists=[p];else S.playlists.push(p);S.shared[key]=p.id;changed()}
+    S.view=p.id;save();renderList();sharedPl=p.id;
+    $('#incTxt').textContent='Opened shared playlist "'+p.name+'" ('+p.items.length+' item'+(p.items.length===1?'':'s')+'). It is saved in your playlists.';
+    $('#incPlay').hidden=false;$('#incAdd').textContent='Remove it';$('#incAdd').hidden=false;$('#inc').classList.add('show');return true}
+  catch{$('#incTxt').textContent='This share link is damaged or incomplete — ask for it again.';$('#incPlay').hidden=$('#incAdd').hidden=true;$('#inc').classList.add('show');return false}}
+const clearInc=()=>{$('#inc').classList.remove('show');if(/^#pl=/.test(location.hash))history.replaceState(null,'',location.pathname+location.search)};
+async function checkHash(){const m=location.hash.match(/^#pl=([jz][\w-]+)$/);if(m)await openShare(m[1])}
+$('#incPlay').onclick=()=>{const p=S.playlists.find(x=>x.id===sharedPl);clearInc();if(p&&p.items.length){errStreak=0;played=new Set();playItem(p.id,p.items[0].id)}};
+$('#incAdd').onclick=()=>{const p=S.playlists.find(x=>x.id===sharedPl);clearInc();if(!p)return;if(S.playing&&S.playing.pl===p.id)idle();
+  S.playlists=S.playlists.filter(x=>x!==p);if(!S.playlists.length)S.playlists.push({id:uid(),name:'My playlist',items:[]});
+  for(const k in S.shared)if(S.shared[k]===p.id)delete S.shared[k];S.view=S.playlists[0].id;changed();renderList()};
 $('#incNo').onclick=clearInc;
 window.addEventListener('hashchange',checkHash);checkHash();
 idb.keys().then(ks=>{ks.forEach(k=>have.add(k));renderList()}).catch(()=>{});
