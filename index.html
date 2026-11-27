@@ -164,7 +164,7 @@ dialog::backdrop{background:#0008}
     <ul>
       <li><b>YouTube, SoundCloud, Vimeo, files, audio links</b>: start and advance on their own.</li>
       <li><b>Spotify</b>: full tracks only when you are logged into Spotify in this browser; otherwise 30-second previews. Advances when playback stops.</li>
-      <li><b>Bandcamp</b>: paste track or album links. The player looks up each one through a public relay, because Bandcamp blocks direct reads. If that fails, drag the <a id="bm" class="bm">Bandcamp → Seamless</a> link to your bookmarks bar, click it on any Bandcamp page and paste here. Bandcamp can't autostart: press play in its player, and the timer starts. Enter the length (mm:ss) in the list; with no length, press Next when it's done.</li>
+      <li><b>Bandcamp</b>: paste track or album links. The player reads each page through a public relay (Bandcamp blocks direct reads) and plays the stream itself: your Play button, real end-of-track detection, albums play through. If a page can't be read, it falls back to Bandcamp's own player, where you press play inside it and a timer advances. If links won't load, drag the <a id="bm" class="bm">Bandcamp → Seamless</a> link to your bookmarks bar, click it on any Bandcamp page and paste here.</li>
       <li>Keys: K play/pause, N next, P previous.</li>
     </ul>
   </div>
@@ -270,10 +270,8 @@ function resolveBandcamp(it){
   const page=it.meta.page||(/\.bandcamp\.com\/(track|album)\//.test(it.src)?it.src:'');
   if(hasId&&(it.dur||!page))return Promise.resolve(true);
   return bcPending[it.id]||(bcPending[it.id]=(async()=>{
-    for(const r of RELAYS){try{
-      const[u,kind]=r(page);const res=await withTimeout(fetch(u),10000,'timeout');if(!res.ok)continue;
-      const html=kind==='json'?((await res.json())||{}).contents||'':await res.text();
-      const d=bcRead(html);if(!d.album&&!d.track)continue;
+    {try{
+      const d=bcRead(await relayFetch(page));if(!d.album&&!d.track)throw 0;
       if(!hasId){it.meta.album=d.album;it.meta.track=d.track}
       if(!it.title&&d.title)it.title=d.title;
       if(!it.dur&&d.dur)it.dur=d.dur;
@@ -281,6 +279,38 @@ function resolveBandcamp(it){
       if(S.playing&&S.playing.item===it.id){curDur=it.dur||curDur;renderNow(it)}
       return true}catch{}}
     delete bcPending[it.id];return hasId})());
+}
+
+/* Direct Bandcamp streams: the page lists each track's 128k MP3 stream. Links expire, so they are fetched fresh (cached 20 min). */
+let relayFirst=0;const bcCache={};
+async function relayFetch(page){
+  for(let n=0;n<RELAYS.length;n++){const i=(relayFirst+n)%RELAYS.length;try{
+    const[u,kind]=RELAYS[i](page);const res=await withTimeout(fetch(u),10000,'timeout');if(!res.ok)continue;
+    const html=kind==='json'?((await res.json())||{}).contents||'':await res.text();
+    if(html&&html.includes('bandcamp')){relayFirst=i;return html}}catch{}}
+  throw new Error('Bandcamp page could not be read')}
+const bcPage=it=>it.meta.page||(/\.bandcamp\.com\/(track|album)\//.test(it.src)?it.src:'');
+async function bcStreams(page,fresh){
+  const hit=bcCache[page];if(hit&&!fresh&&Date.now()-hit.t<12e5)return hit.v;
+  const doc=new DOMParser().parseFromString(await relayFetch(page),'text/html');const el=doc.querySelector('[data-tralbum]');if(!el)return null;
+  const t=JSON.parse(el.getAttribute('data-tralbum'));
+  const v={artist:String(t.artist||''),tracks:(t.trackinfo||[]).filter(x=>x.file&&x.file['mp3-128']).map(x=>({title:String(x.title||''),dur:+x.duration||0,src:String(x.file['mp3-128'])})).filter(x=>/^https:\/\//.test(x.src))};
+  bcCache[page]={t:Date.now(),v};return v}
+function bcDirect(it,c,data,page){
+  stage.classList.add('t-audio');stage.classList.remove('t-bandcamp');
+  const wrap=document.createElement('div');wrap.className='aud';wrap.innerHTML='<div class="disc"></div>';
+  const el=document.createElement('audio');el.controls=true;el.preload='auto';el.volume=S.volume/100;wrap.appendChild(el);stage.appendChild(wrap);
+  let k=0,retried=false,tracks=data.tracks;const n=tracks.length;
+  const load=()=>{const t=tracks[k];el.src=t.src;c.title(it.title||t.title,(data.artist?data.artist+' · ':'')+'Bandcamp'+(n>1?' · track '+(k+1)+'/'+n+': '+t.title:''));
+    el.play().catch(()=>c.status('Press play to start'))};
+  el.onended=()=>{if(++k<n){retried=false;load()}else c.ended()};
+  el.onplay=()=>c.playing(true);el.onpause=()=>c.playing(false);
+  el.ontimeupdate=()=>c.progress(el.currentTime,el.duration||(tracks[k]||{}).dur||0);
+  el.onerror=async()=>{if(retried)return c.error('Bandcamp stream failed');retried=true;
+    try{const f=await bcStreams(page,true);if(f&&f.tracks[k]){tracks=f.tracks;load()}else c.error('Bandcamp stream failed')}catch{c.error('Bandcamp stream failed')}};
+  load();
+  return{toggle:()=>el.paused?el.play():el.pause(),destroy:()=>{el.pause();el.removeAttribute('src');el.load();wrap.remove()},
+    volume:v=>el.volume=v/100,seek:s=>el.currentTime=s,restart:()=>{el.currentTime=0;el.play()},time:()=>el.currentTime};
 }
 
 /* ---------- script loaders ---------- */
@@ -345,6 +375,10 @@ async vimeo(it,c){
   return{toggle:()=>p.getPaused().then(x=>x?p.play():p.pause()),destroy:()=>{try{p.destroy()}catch{}f.remove()},volume:v=>p.setVolume(v/100),seek:s=>p.setCurrentTime(s),restart:()=>p.setCurrentTime(0),time:()=>pos};
 },
 async bandcamp(it,c){
+  const page=bcPage(it);
+  if(page){c.status('Loading from Bandcamp…');const d=await bcStreams(page).catch(()=>null);
+    if(d&&d.tracks.length){if(!it.dur){it.dur=d.tracks.reduce((a,t)=>a+t.dur,0);changed();renderList()}c.status('');return bcDirect(it,c,d,page)}
+    c.status('No direct stream for this one — using the Bandcamp player')}
   if(!(it.meta.album||it.meta.track)||!it.dur){c.status('Looking up the Bandcamp player…');if(!await resolveBandcamp(it))throw new Error('Could not read this Bandcamp page. Use the "Bandcamp → Seamless" bookmark from Settings')}
   const m=it.meta,album=m.album&&!m.track;
   const f=frame(`https://bandcamp.com/EmbeddedPlayer/${m.album?'album='+m.album+'/':''}${m.track?'track='+m.track+'/':''}size=large/bgcol=ffffff/linkcol=1240e0/tracklist=${album?'true':'false'}/artwork=small/transparent=true/`,'autoplay');
