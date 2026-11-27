@@ -171,6 +171,12 @@ dialog::backdrop{background:#0008}
     <label>Gist ID (filled in automatically) <input type="text" id="gId" autocomplete="off"></label>
     <div class="row"><button class="pri" id="gSave">Save &amp; sync now</button><button id="gPull">Pull from gist</button><button id="gPush">Push to gist</button><button id="gForget">Forget token</button></div>
     <p id="gMsg"></p>
+    <h4>Your own Bandcamp relay (recommended)</h4>
+    <p>Bandcamp doesn't let web pages read it directly, so the player reads it through a relay. The free public relays are often down or rate-limited. Your own relay is free on Cloudflare and takes about 5 minutes: sign up at <b>dash.cloudflare.com</b> → <b>Workers &amp; Pages</b> → <b>Create</b> → <b>Worker</b> → name it → <b>Deploy</b> → <b>Edit code</b>. Replace the code with the code below, click <b>Deploy</b>, then paste the worker's address (…workers.dev) here.</p>
+    <pre id="wCode" style="background:var(--zone);padding:10px;border-radius:8px;font-size:12px;max-height:160px;overflow:auto;margin:0"></pre>
+    <div class="row"><button id="wCopy">Copy code</button><span id="wMsg"></span></div>
+    <label>Relay address <input type="text" id="relUrl" autocomplete="off" placeholder="https://bandcamp-relay.yourname.workers.dev"></label>
+    <div class="row"><button class="pri" id="relSave">Save &amp; test</button><span id="relMsg"></span></div>
     <h4>Backup</h4>
     <div class="row"><button id="bExp">Export JSON</button><button id="bImp">Import JSON</button><input type="file" id="impIn" accept=".json,application/json" hidden></div>
     <h4>How each source behaves</h4>
@@ -296,7 +302,11 @@ function resolveBandcamp(it){
 
 /* Direct Bandcamp streams: the page lists each track's 128k MP3 stream. Links expire, so they are fetched fresh (cached 20 min). */
 let relayFirst=0;const bcCache={};
+async function ownRelay(page){const r=(S.relay||'').trim();if(!r)return null;
+  const u=r+(r.includes('?')?'&':'?')+'url='+encodeURIComponent(page);const res=await withTimeout(fetch(u),12000,'timeout');
+  if(!res.ok)throw new Error('Your relay answered '+res.status);return res.text()}
 async function relayFetch(page){
+  if(S.relay){try{const html=await ownRelay(page);if(html&&html.includes('bandcamp'))return html}catch{}}
   for(let n=0;n<RELAYS.length;n++){const i=(relayFirst+n)%RELAYS.length;try{
     const[u,kind]=RELAYS[i](page);const res=await withTimeout(fetch(u),10000,'timeout');if(!res.ok)continue;
     const html=kind==='json'?((await res.json())||{}).contents||'':await res.text();
@@ -391,8 +401,8 @@ async bandcamp(it,c){
   const page=bcPage(it);
   if(page){c.status('Loading from Bandcamp…');const d=await bcStreams(page).catch(()=>null);
     if(d&&d.tracks.length){if(!it.dur){it.dur=d.tracks.reduce((a,t)=>a+t.dur,0);changed();renderList()}c.status('');return bcDirect(it,c,d,page)}
-    c.status('No direct stream for this one — using the Bandcamp player')}
-  if(!(it.meta.album||it.meta.track)||!it.dur){c.status('Looking up the Bandcamp player…');if(!await resolveBandcamp(it))throw new Error('Could not read this Bandcamp page. Use the "Bandcamp → Seamless" bookmark from Settings')}
+    c.status(d?'This release has no free stream — using the Bandcamp player':(S.relay?'Your relay and the public relays could not read Bandcamp':'The free public relays are down')+' — using the Bandcamp player. For reliable playback set up your own relay in Settings.')}
+  if(!(it.meta.album||it.meta.track)||!it.dur){c.status('Looking up the Bandcamp player…');if(!await resolveBandcamp(it))throw new Error(S.relay?'Your relay could not read this Bandcamp page — check it in Settings':'Could not reach Bandcamp: the free public relays are down. Set up your own relay in Settings (about 5 minutes)')}
   const m=it.meta,album=m.album&&!m.track;
   const f=frame(`https://bandcamp.com/EmbeddedPlayer/${m.album?'album='+m.album+'/':''}${m.track?'track='+m.track+'/':''}size=large/bgcol=ffffff/linkcol=1240e0/tracklist=${album?'true':'false'}/artwork=small/transparent=true/`,'autoplay');
   f.style.width='100%';f.style.height='100%';f.style.border='0';
@@ -581,6 +591,27 @@ document.addEventListener('drop',e=>{if(dragId)return;e.preventDefault();const f
 document.addEventListener('keydown',e=>{if(e.target.closest('input,textarea,select,dialog')||e.ctrlKey||e.metaKey||e.altKey)return;const k=e.key.toLowerCase();
   if(k==='k'){e.preventDefault();toggle()}if(k==='n')next(false);if(k==='p')prev()});
 if('mediaSession' in navigator)try{const ms=navigator.mediaSession;ms.setActionHandler('nexttrack',()=>next(false));ms.setActionHandler('previoustrack',prev);ms.setActionHandler('play',()=>A?A.toggle():toggle());ms.setActionHandler('pause',()=>A&&A.toggle())}catch{}
+
+/* ---------- own relay ---------- */
+const WORKER=`export default {
+  async fetch(req) {
+    const cors = { "Access-Control-Allow-Origin": "*" };
+    let t;
+    try { t = new URL(new URL(req.url).searchParams.get("url")); }
+    catch { return new Response("missing or bad url", { status: 400, headers: cors }); }
+    const ok = t.protocol === "https:" && (t.hostname === "bandcamp.com" || t.hostname.endsWith(".bandcamp.com"));
+    if (!ok) return new Response("only bandcamp.com pages", { status: 403, headers: cors });
+    const r = await fetch(t, { headers: { "User-Agent": "Mozilla/5.0" } });
+    return new Response(r.body, { status: r.status, headers: { ...cors, "Content-Type": "text/html; charset=utf-8" } });
+  }
+};`;
+$('#wCode').textContent=WORKER;
+$('#wCopy').onclick=()=>navigator.clipboard.writeText(WORKER).then(()=>$('#wMsg').textContent='Copied',()=>$('#wMsg').textContent='Select the code and copy it');
+$('#relUrl').value=S.relay||'';
+$('#relSave').onclick=async()=>{let v=$('#relUrl').value.trim();if(v&&!/^https:\/\//.test(v))v='https://'+v;S.relay=v;save();$('#relUrl').value=v;
+  if(!v)return $('#relMsg').textContent='Relay removed';$('#relMsg').textContent='Testing…';
+  try{const html=await ownRelay('https://bandcamp.com/');$('#relMsg').textContent=html&&html.includes('bandcamp')?'Works — Bandcamp will use your relay':'Answered, but not with a Bandcamp page'}
+  catch(e){$('#relMsg').textContent='Not working: '+e.message}};
 
 /* ---------- start ---------- */
 $('#bm').href="javascript:(()=>{const q=s=>document.querySelector(s),v=q('meta[property=\"og:video\"]'),t=q('meta[property=\"og:title\"]');if(!v){alert('Open a Bandcamp track or album page first');return}let d=0;try{const T=JSON.parse(q('[data-tralbum]').getAttribute('data-tralbum')).trackinfo.map(x=>+x.duration||0);d=/album=/.test(v.content)&&!/track=/.test(v.content)?T.reduce((a,b)=>a+b,0):T[0]}catch(e){}const s=v.content+'\\t'+(t?t.content:'')+'\\t'+Math.round(d)+'\\t'+location.origin+location.pathname;navigator.clipboard.writeText(s).then(()=>alert('Copied. Paste it into Seamless.'),()=>prompt('Copy this:',s))})()";
