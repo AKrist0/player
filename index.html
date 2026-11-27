@@ -27,6 +27,8 @@ header button,header select{border-color:#ffffff55;color:#fff;background:#ffffff
 header select{min-height:40px;border:1px solid #ffffff55;border-radius:8px;padding:0 10px;max-width:220px}
 header select option{color:#000}
 #sync{font-size:13px;opacity:.85}
+#inc{display:none;background:var(--zone);border-bottom:1px solid var(--line);padding:10px max(4vw,16px);gap:10px 16px;align-items:center;flex-wrap:wrap;font-size:15px}
+#inc.show{display:flex}#inc .row{display:flex;gap:8px;flex-wrap:wrap}
 #warn{display:none;background:#fff4d6;color:#4a3500;padding:10px max(4vw,16px);font-size:14px}
 #warn code{background:#0001;padding:1px 5px;border-radius:4px}
 main{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:28px;padding:24px max(4vw,16px) 48px;max-width:1400px;margin:0 auto}
@@ -111,9 +113,11 @@ dialog::backdrop{background:#0008}
   <h1>Seamless</h1>
   <span id="sync"></span>
   <select id="plSel" aria-label="Playlist"></select>
+  <button id="plShare" title="Share this playlist as a link">Share</button>
   <button id="plNew" title="New playlist">New</button>
   <button id="plMenu" title="Playlist, sync and help">Settings</button>
 </header>
+<div id="inc" role="region" aria-label="Shared playlist"><span id="incTxt"></span><span class="row"><button class="pri" id="incPlay">Add &amp; play</button><button id="incAdd">Add to my playlists</button><button id="incNo">Dismiss</button></span></div>
 <div id="warn">Opened from disk: YouTube refuses to play on <code>file://</code>. In this folder run <code>python3 -m http.server</code> and open <code>http://localhost:8000/seamless.html</code>, or host the file on GitHub Pages.</div>
 <main>
   <section class="player">
@@ -147,6 +151,15 @@ dialog::backdrop{background:#0008}
   </section>
 </main>
 
+<dialog id="shDlg">
+  <div class="dh"><h3>Share playlist</h3><button id="shClose">Close</button></div>
+  <div class="db">
+    <p id="shInfo"></p>
+    <label>Link <input type="text" id="shUrl" readonly></label>
+    <div class="row"><button class="pri" id="shCopy">Copy link</button><button id="shNative" hidden>Share…</button><span id="shMsg"></span></div>
+    <p>The whole playlist is stored inside the link itself, so nothing is uploaded anywhere. Whoever opens it sees the playlist and can add it to their own. Later changes you make aren't in a link you've already sent; share again to send an update.</p>
+  </div>
+</dialog>
 <dialog id="dlg">
   <div class="dh"><h3>Settings</h3><button id="dClose">Close</button></div>
   <div class="db">
@@ -572,6 +585,38 @@ if('mediaSession' in navigator)try{const ms=navigator.mediaSession;ms.setActionH
 $('#bm').href="javascript:(()=>{const q=s=>document.querySelector(s),v=q('meta[property=\"og:video\"]'),t=q('meta[property=\"og:title\"]');if(!v){alert('Open a Bandcamp track or album page first');return}let d=0;try{const T=JSON.parse(q('[data-tralbum]').getAttribute('data-tralbum')).trackinfo.map(x=>+x.duration||0);d=/album=/.test(v.content)&&!/track=/.test(v.content)?T.reduce((a,b)=>a+b,0):T[0]}catch(e){}const s=v.content+'\\t'+(t?t.content:'')+'\\t'+Math.round(d)+'\\t'+location.origin+location.pathname;navigator.clipboard.writeText(s).then(()=>alert('Copied. Paste it into Seamless.'),()=>prompt('Copy this:',s))})()";
 if(location.protocol==='file:')$('#warn').style.display='block';
 S.playing=null;tg();renderList();
+/* ---------- share by link: playlist packed into the URL hash ---------- */
+const b64e=u8=>{let s='';for(let i=0;i<u8.length;i+=0x8000)s+=String.fromCharCode(...u8.subarray(i,i+0x8000));return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')};
+const b64d=s=>{s=s.replace(/-/g,'+').replace(/_/g,'/');return Uint8Array.from(atob(s),ch=>ch.charCodeAt(0))};
+async function pack(o){const d=new TextEncoder().encode(JSON.stringify(o));
+  if(window.CompressionStream){try{return'z'+b64e(new Uint8Array(await new Response(new Blob([d]).stream().pipeThrough(new CompressionStream('deflate-raw'))).arrayBuffer()))}catch{}}return'j'+b64e(d)}
+async function unpack(s){const u8=b64d(s.slice(1));const txt=s[0]==='z'?await new Response(new Blob([u8]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).text():new TextDecoder().decode(u8);return JSON.parse(txt)}
+$('#plShare').onclick=async()=>{const p=pl(),links=p.items.filter(x=>x.type!=='file'),files=p.items.length-links.length;
+  if(!links.length){$('#shInfo').textContent=files?'This playlist only has uploaded files. Files stay on your device, so there is nothing to put in a link.':'This playlist is empty.';$('#shUrl').value='';$('#shDlg').showModal();return}
+  const o={v:1,n:p.name,i:links.map(x=>{const r={s:x.src};if(x.title)r.t=x.title;if(x.artist)r.a=x.artist;if(x.dur)r.d=Math.round(x.dur*10)/10;
+    if(x.type==='bandcamp'){const m={};for(const k of['album','track','page'])if(x.meta[k])m[k]=x.meta[k];r.m=m}return r})};
+  const url=location.origin+location.pathname+'#pl='+await pack(o);
+  $('#shUrl').value=url;$('#shMsg').textContent='';
+  $('#shInfo').textContent='"'+p.name+'" — '+links.length+' item'+(links.length===1?'':'s')+(files?'. '+files+' uploaded file'+(files===1?' is':'s are')+' left out: files stay on your device.':'.');
+  $('#shNative').hidden=!navigator.share;$('#shDlg').showModal();$('#shUrl').select()};
+$('#shClose').onclick=()=>$('#shDlg').close();
+$('#shCopy').onclick=()=>{const u=$('#shUrl').value;if(!u)return;navigator.clipboard.writeText(u).then(()=>$('#shMsg').textContent='Copied',()=>{$('#shUrl').select();document.execCommand('copy');$('#shMsg').textContent='Copied'})};
+$('#shNative').onclick=()=>navigator.share({title:pl().name,url:$('#shUrl').value}).catch(()=>{});
+let incoming=null;
+async function checkHash(){const m=location.hash.match(/^#pl=([jz][\w-]+)$/);if(!m)return;
+  try{const o=await unpack(m[1]);const items=(Array.isArray(o.i)?o.i:[]).slice(0,2000).map(r=>cleanItem({src:r.s,title:r.t,artist:r.a,dur:r.d,meta:r.m})).filter(Boolean);
+    if(!items.length)throw 0;items.forEach(x=>x.id=uid());incoming={name:String(o.n||'Shared playlist').slice(0,80),items};
+    $('#incTxt').textContent='Shared playlist: "'+incoming.name+'" — '+items.length+' item'+(items.length===1?'':'s');$('#inc').classList.add('show')}
+  catch{$('#incTxt').textContent='This share link is damaged or incomplete.';$('#incPlay').hidden=$('#incAdd').hidden=true;$('#inc').classList.add('show')}}
+const clearInc=()=>{incoming=null;$('#inc').classList.remove('show');$('#incPlay').hidden=$('#incAdd').hidden=false;history.replaceState(null,'',location.pathname+location.search)};
+function takeIncoming(){if(!incoming)return null;const only=S.playlists.length===1&&!S.playlists[0].items.length;let name=incoming.name;const names=new Set(only?[]:S.playlists.map(p=>p.name));for(let k=2;names.has(name);k++)name=incoming.name+' ('+k+')';
+  const p={id:uid(),name,items:incoming.items};
+  if(only)S.playlists=[p];else S.playlists.push(p);
+  S.view=p.id;changed();renderList();clearInc();return p}
+$('#incAdd').onclick=()=>takeIncoming();
+$('#incPlay').onclick=()=>{const p=takeIncoming();if(p&&p.items.length){errStreak=0;played=new Set();playItem(p.id,p.items[0].id)}};
+$('#incNo').onclick=clearInc;
+window.addEventListener('hashchange',checkHash);checkHash();
 idb.keys().then(ks=>{ks.forEach(k=>have.add(k));renderList()}).catch(()=>{});
 if(S.gist.token){syncMsg('Checking gist…');pull(true).then(r=>syncMsg(r==='pulled'?'Pulled latest':'Up to date')).catch(e=>syncMsg('Sync failed',e))}
 }
